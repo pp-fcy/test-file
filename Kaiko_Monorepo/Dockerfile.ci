@@ -1,0 +1,31 @@
+# gitlab runner Dockerfile
+
+FROM python:3.11-slim
+
+# Install system dependencies
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    curl=8.14.1-2 \
+    git=1:2.47.3-0+deb13u1 \
+    build-essential=12.12 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Use bash with pipefail for subsequent RUN commands (fixes hadolint DL4006)
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Install Pants launcher
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://static.pantsbuild.org/setup/get-pants.sh | \
+    bash -s -- -d /usr/local/bin
+
+
+# Set up working directory
+WORKDIR /workspace
+
+# Create cache directories
+RUN mkdir -p .cache/pants
+
+# Set environment variables
+ENV PANTS_CACHE_DIR=/workspace/.cache/pants
+ENV PANTS_CONFIG_FILES="['pants.toml']"
+
+# Default command
+CMD ["pants", "--version"]

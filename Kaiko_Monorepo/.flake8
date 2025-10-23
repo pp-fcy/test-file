@@ -1,0 +1,18 @@
+[flake8]
+max-line-length = 88
+extend-ignore = E203, W503, C901
+exclude =
+    .git,
+    __pycache__,
+    .venv,
+    venv,
+    build,
+    dist,
+    *.egg-info,
+    .pants.d,
+    .mypy_cache,
+    .coverage,
+    htmlcov
+per-file-ignores =
+    __init__.py:F401,W292,E302,E305
+max-complexity = 10

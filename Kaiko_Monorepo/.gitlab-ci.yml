@@ -1,0 +1,331 @@
+---
+stages:
+  - setup
+  - quality
+  - test
+  - integration
+  - deploy
+
+variables:
+  PANTS_CONFIG_FILES: "pants.toml"
+  PANTS_CONCURRENT: "true"
+  PANTS_PANTSD: "true"
+  PANTS_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pants"
+  # Ensure Pants launcher caches inside project cache so GitLab cache can persist it
+  XDG_CACHE_HOME: "$CI_PROJECT_DIR/.cache"
+  # CI-specific optimizations
+  PANTS_COLORS: "true"
+  PANTS_STATS_LOG: "true"
+  # Docker runner optimizations
+  DOCKER_DRIVER: overlay2
+  # Resource optimization for Docker runners
+  PANTS_PROCESS_EXECUTION_LOCAL_PARALLELISM: "2"
+  PANTS_RULE_THREADS_CORE: "2"
+  PANTS_RULE_THREADS_MAX: "4"
+
+.incremental_cache: &incremental_cache
+  cache:
+    key:
+      files:
+        - pants.toml
+        - pyproject.toml
+    paths:
+      - .cache/pants/named_caches/
+      - .cache/pants/lmdb_store/
+      - .cache/nce/
+    policy: pull-push
+
+## Build custom CI image with all dependencies
+build-ci-image:
+  stage: setup
+  tags:
+    - default
+  image: docker:stable
+  services:
+    - name: docker:dind
+  variables:
+    DOCKER_TLS_CERTDIR: ""  # Disable TLS
+    DOCKER_HOST: tcp://localhost:2375/
+  script:
+    - echo "Building custom CI image..."
+    - docker build -f Dockerfile.ci -t ci-runner:$CI_COMMIT_SHA .
+    - docker build -f Dockerfile.ci -t ci-runner:latest .
+    - echo "Custom CI image built and stored locally"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - Dockerfile.ci
+    - when: manual
+      allow_failure: true
+
+# PRODUCTION SETUP INSTRUCTIONS:
+# To enable registry push for production use:
+# 1. Uncomment the following lines in build-ci-image script:
+#    - echo "Pushing custom CI image to registry..."
+#    - docker tag ci-runner:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/ci-runner:$CI_COMMIT_SHA
+#    - docker tag ci-runner:latest $CI_REGISTRY_IMAGE/ci-runner:latest
+#    - docker push $CI_REGISTRY_IMAGE/ci-runner:$CI_COMMIT_SHA
+#    - docker push $CI_REGISTRY_IMAGE/ci-runner:latest
+# 2. Update all job image references from "ci-runner:latest" to "$CI_REGISTRY_IMAGE/ci-runner:latest"
+
+# Setup stage - prepare environment and dependencies
+setup:
+  stage: setup
+  tags:
+    - default
+  needs:
+    - job: build-ci-image
+      optional: true
+  image:
+    name: ci-runner:latest
+  <<: *incremental_cache
+
+  script:
+    - |
+      # Create dependency fingerprint
+      DEPS_HASH=$(cat pants.toml pyproject.toml 2>/dev/null | sha256sum | cut -d' ' -f1 | head -c 12)
+      SETUP_MARKER=".cache/setup-markers/complete-${DEPS_HASH}"
+
+      echo "=== CACHE VALIDATION ==="
+      echo "Dependency hash: $DEPS_HASH"
+      echo "Setup marker: $SETUP_MARKER"
+
+      # Show current cache state
+      echo "Current cache contents:"
+      find .cache/pants/named_caches -name "*.pex" -type d 2>/dev/null | wc -l || echo "0 PEX files"
+      du -sh .cache/pants/named_caches/ 2>/dev/null || echo "0B"
+
+      # Check if setup needed
+      if [ -f "$SETUP_MARKER" ]; then
+        echo "Cache is warm for this configuration"
+        echo "Last setup: $(cat $SETUP_MARKER)"
+        echo "Verifying cache integrity..."
+
+        # Verify cache works by testing a quick operation
+        if pants --stats-log list data_processor/tests:: >/dev/null 2>&1; then
+          echo "Cache validation successful - skipping setup"
+          exit 0
+        else
+          echo "Cache validation failed - will rebuild"
+          rm -f "$SETUP_MARKER"
+        fi
+      fi
+
+    - echo "Running full setup - dependencies changed or cache invalid"
+    - echo "=== PANTS BOOTSTRAP ==="
+    - pants --version
+
+    - echo "=== GENERATING LOCKFILES ==="
+    - pants generate-lockfiles
+
+    - echo "=== WARMING TEST CACHES ==="
+    - "pants export ::"
+
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - pants.toml
+        - pyproject.toml
+        - "**/BUILD"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - pants.toml
+        - pyproject.toml
+        - "**/BUILD"
+    - when: manual
+      allow_failure: true
+
+# Quality checks - formatting, linting, type checking
+quality-check:
+  stage: quality
+  tags:
+    - default
+  image:
+    name: ci-runner:latest
+  <<: *incremental_cache
+  before_script:
+    - echo "Starting quality checks..."
+  script:
+    - echo "=== Determine what to check based on pipeline source ==="
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        echo "Changed files since target branch:"
+        git diff --name-only $CI_MERGE_REQUEST_TARGET_BRANCH_SHA...$CI_COMMIT_SHA | head -10
+        CHANGED_SINCE="--changed-since=$CI_MERGE_REQUEST_TARGET_BRANCH_SHA"
+      else
+        echo "Changed files since last commit:"
+        git diff --name-only HEAD~1..HEAD | head -10
+        CHANGED_SINCE="--changed-since=HEAD~1"
+      fi
+    - echo "Running linting on changed files and dependents..."
+    - pants $CHANGED_SINCE --changed-dependents=transitive lint
+    - echo "Running formatting checks on changed files..."
+    - pants $CHANGED_SINCE fmt
+    - echo "Running type checking on changed files and dependents..."
+    - pants $CHANGED_SINCE --changed-dependents=transitive check
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "**/*.py"
+        - "**/*.yml"
+        - "**/*.yaml"
+        - pants.toml
+        - pyproject.toml
+        - BUILD
+        - "**/BUILD"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - "**/*.py"
+        - "**/*.yml"
+        - "**/*.yaml"
+        - pants.toml
+        - pyproject.toml
+        - BUILD
+        - "**/BUILD"
+      when: manual
+      allow_failure: true
+
+# Test data processor service
+test-data-processor:
+  stage: test
+  tags:
+    - default
+  image:
+    name: ci-runner:latest
+  <<: *incremental_cache
+  needs:
+    - quality-check
+  script:
+    # Use incremental builds for tests
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        CHANGED_SINCE="--changed-since=$CI_MERGE_REQUEST_TARGET_BRANCH_SHA"
+      else
+        CHANGED_SINCE="--changed-since=HEAD~1"
+      fi
+
+    # Test shared utilities if they changed
+    - echo "Testing shared utilities..."
+    - "pants test shared/tests::"
+
+    # Test data processor
+    - echo "Testing data processor service..."
+    - "pants test data_processor/tests::"
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - data_processor/**/*
+        - shared/**/*
+        - pants.toml
+        - pyproject.toml
+        - BUILD
+        - "**/BUILD"
+
+# Test model service
+test-model-service:
+  stage: test
+  tags:
+    - default
+  image:
+    name: ci-runner:latest
+  <<: *incremental_cache
+  needs:
+    - quality-check
+  script:
+    # Use incremental builds for tests
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        CHANGED_SINCE="--changed-since=$CI_MERGE_REQUEST_TARGET_BRANCH_SHA"
+      else
+        CHANGED_SINCE="--changed-since=HEAD~1"
+      fi
+
+    # Test shared utilities if they changed
+    - echo "Testing shared utilities..."
+    - "pants test shared/tests::"
+
+    # Test model service
+    - echo "Testing model service..."
+    - "pants test model_service/tests::"
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - model_service/**/*
+        - shared/**/*
+        - pants.toml
+        - pyproject.toml
+        - BUILD
+        - "**/BUILD"
+
+
+# run all tests manually
+tests-all:
+  stage: integration
+  tags:
+    - default
+  image:
+    name: ci-runner:latest
+  <<: *incremental_cache
+  script:
+    - echo "Running integration tests..."
+    # Start services for integration testing
+    - pants run data_processor:app &
+    - DATA_PROCESSOR_PID=$!
+    - sleep 5
+    - pants run model_service:app &
+    - MODEL_SERVICE_PID=$!
+    - sleep 5
+    # Run integration tests
+    - "pants test ::"
+    # Clean up processes
+    - kill $DATA_PROCESSOR_PID $MODEL_SERVICE_PID || true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+# Build and package services
+build-data-processor:
+  stage: deploy
+  image: docker:stable
+  tags:
+    - default
+  services:
+    - docker:dind
+  script:
+    - echo "Building data processor service..."
+    # Build Docker image
+    # Push to registry
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+build-model-service:
+  stage: deploy
+  image: docker:stable
+  tags:
+    - default
+  services:
+    - docker:dind
+  script:
+    - echo "Building model service..."
+    # Build Docker image
+    # Push to registry if on main branch
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+# Deploy to staging (only on main/staging branch)
+deploy-staging:
+  stage: deploy
+  image: ci-runner:latest # could be changed to a prod deilvery image
+  tags:
+    - default
+  script:
+    - echo "Start deploy on stage env"
+    - echo "Staging deployment complete"
+  environment:
+    name: staging
+    url: https://staging.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
